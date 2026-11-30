@@ -1833,9 +1833,18 @@ export def main [
 	check-backup-secrets ($released | from yaml) $target_ns
 	# A tenant's publisher may write some kinds and not others, and admission holds its hosts: the API
 	# server is asked first, so a refusal fails the release before it has changed anything.
+	# Jobs are asked as the creates run-job makes after deleting the last release's: applied over it,
+	# a changed pod template is refused as immutable, and only AlreadyExists (checked after admission) passes.
 	if $is_tenant {
-		let dry = ($released | do { ^kubectl apply --dry-run=server -f - } | complete)
+		let dry = ($docs | where {|d| not ($d in $jobs_yaml) } | str join "\n---\n" | do { ^kubectl apply --dry-run=server -f - } | complete)
 		if $dry.exit_code != 0 { error make { msg: $"($target_ns)'s publisher may not release this: ($dry.stderr | str trim)" } }
+		for job in $jobs_yaml {
+			let made = ($job | do { ^kubectl create --dry-run=server -n $target_ns -f - } | complete)
+			let said = ($made.stderr | lines | where {|l| ($l | str trim | is-not-empty) and not ($l starts-with "Warning:") })
+			if $made.exit_code != 0 and not (($said | is-not-empty) and ($said | all {|l| $l =~ '^Error from server \(AlreadyExists\): ' })) {
+				error make { msg: $"($target_ns)'s publisher may not release this: ($made.stderr | str trim)" }
+			}
+		}
 	}
 	print $"Applying manifests for ($rname)..."
 	$docs | where {|d| not ($d in $deployments_yaml or $d in $jobs_yaml) } | str join "\n---\n" | kubectl apply -f -
