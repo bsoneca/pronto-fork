@@ -1568,6 +1568,46 @@ app: state: mecha: rows: OtherMachine: {
   } finally { await db.close(); }
 }});
 
+// How long a small program may take to evaluate. Each one here takes about a
+// second; a schema rule that makes CUE 0.18 unify an action-or-list field with
+// [...] once per arrow ran past 30 GB and an hour on a real app (pronto v1.24.0
+// to v1.28.3), and one such arrow alone was enough to stall this fixture.
+const EVAL_BUDGET_MS = 30_000;
+
+// Every place a machine's states accept one action or a list of them (and a
+// raise, one notification or a list), in one program
+// per form, so a rule that reads one of those fields the slow way fails here
+// within the budget instead of in an app's generate.
+Deno.test("an action-or-list field in every state arrow position evaluates within budget, in either form", async () => {
+  const one = '{raise: {notify: "trace", payload: "x"}}';
+  for (const [form, x] of [["single action", one], ["list", `[${one}]`]]) {
+    const program = paymentProgram({
+      machine: `
+        pending: {
+          entry: ${x}
+          exit: ${x}
+          on: {pay: "charging", cancel: {target: "failed", actions: ${x}}, hold: [{target: "failed", actions: ${x}}], delete: {actions: ${x}}}
+          after: {"1000": {target: "failed", actions: ${x}}, "2000": [{guard: "true", target: "failed", actions: ${x}}, {target: "failed", actions: ${x}}]}
+        }
+        charging: {
+          exit: ${x}
+          invoke: {
+            src: "charge"
+            onDone: [{guard: "outcome->'data'->>'branch' = 'a'", target: "settled", actions: ${x}}, {target: "settled", actions: ${x}}]
+            onError: {target: "failed", actions: ${x}}
+          }
+        }
+        refunding: invoke: {src: "refund", onDone: {target: "settled", actions: ${x}}, onError: [{target: "failed", actions: ${x}}]}
+        settled: {type: "final", entry: {raise: ${form === "list" ? "[" : ""}{notify: "trace", payload: "settled"}${form === "list" ? "]" : ""}}}
+        failed: on: {retry: "pending", refund: "refunding"}`,
+    }) + `
+app: state: effects: refund: {input: {amount: "NEW.total"}, sink: {origin: "https://api.acquirer.example", idempotent: true}, note: "the acquirer deduplicates on Idempotency-Key"}
+`;
+    const res = await cue(["export", "-", "-e", "app.meta.name"], program, { budgetMs: EVAL_BUDGET_MS });
+    assertEquals(res.success, true, `${form}: ${res.stderr}`);
+  }
+});
+
 // Regression: copying arrow action lists across many invoking states caused exponential CUE 0.18 memory growth.
 // Odd branches use the single-action form: unifying that disjunction with [...] per arrow cost tens of GB on ume-parceiros.
 Deno.test("multi-state invoking machines evaluate reject rules via boolean flags and still refuse outcome rejects", async () => {
@@ -1586,18 +1626,18 @@ app: state: effects: {
   ${states.slice(1).map(({ eff }) => `"${eff}": {input: {amount: "NEW.total"}, sink: {origin: "https://api.acquirer.example", idempotent: true}, note: "step ${eff}"}`).join("\n  ")}
 }
 `;
-  const okRes = await cue(["export", "-", "-e", "app.meta.name"], buildProgram());
+  const okRes = await cue(["export", "-", "-e", "app.meta.name"], buildProgram(), { budgetMs: EVAL_BUDGET_MS });
   assertEquals(okRes.success, true, okRes.stderr);
 
-  const actionReject = await cue(["export", "-", "-e", "app"], buildProgram('{target: "settled", actions: [{reject: "blocked"}]}'));
+  const actionReject = await cue(["export", "-", "-e", "app"], buildProgram('{target: "settled", actions: [{reject: "blocked"}]}'), { budgetMs: EVAL_BUDGET_MS });
   assertEquals(actionReject.success, false);
   assertStringIncludes(actionReject.stderr, "outcome's actions reject");
 
-  const singleReject = await cue(["export", "-", "-e", "app"], buildProgram('{target: "settled", actions: {reject: "blocked"}}'));
+  const singleReject = await cue(["export", "-", "-e", "app"], buildProgram('{target: "settled", actions: {reject: "blocked"}}'), { budgetMs: EVAL_BUDGET_MS });
   assertEquals(singleReject.success, false);
   assertStringIncludes(singleReject.stderr, "outcome's actions reject");
 
-  const entryReject = await cue(["export", "-", "-e", "app"], buildProgram('"settled"', '[{reject: "blocked"}]'));
+  const entryReject = await cue(["export", "-", "-e", "app"], buildProgram('"settled"', '[{reject: "blocked"}]'), { budgetMs: EVAL_BUDGET_MS });
   assertEquals(entryReject.success, false);
   assertStringIncludes(entryReject.stderr, "outcome's entry or exit actions reject");
 });

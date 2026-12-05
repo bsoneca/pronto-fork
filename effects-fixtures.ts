@@ -187,13 +187,24 @@ export function bridgedReadProgram({ sink, bridge = `{container: "vendor", port:
     (sink === undefined ? RATE_TIERS : "");
 }
 
-export async function cue(args: string[], code: string): Promise<{ success: boolean; stdout: string; stderr: string }> {
-  const child = new Deno.Command("cue", { args, stdin: "piped", stdout: "piped", stderr: "piped" }).spawn();
+/** Runs cue on `code` from stdin. With `budgetMs`, a cue still running then
+ * is killed and reported as a failure, so a program that sends CUE into a
+ * runaway evaluation fails its test instead of hanging the suite. */
+export async function cue(args: string[], code: string, { budgetMs }: { budgetMs?: number } = {}): Promise<{ success: boolean; stdout: string; stderr: string }> {
+  const signal = budgetMs === undefined ? undefined : AbortSignal.timeout(budgetMs);
+  const child = new Deno.Command("cue", { args, stdin: "piped", stdout: "piped", stderr: "piped", signal }).spawn();
   const writer = child.stdin.getWriter();
-  await writer.write(new TextEncoder().encode(code));
-  await writer.close();
+  // A cue killed at the budget before it read stdin breaks the pipe; output() still reports it.
+  try {
+    await writer.write(new TextEncoder().encode(code));
+    await writer.close();
+  } catch (e) {
+    if (!signal?.aborted) throw e;
+  }
   const res = await child.output();
-  return { success: res.success, stdout: new TextDecoder().decode(res.stdout), stderr: new TextDecoder().decode(res.stderr) };
+  const stderr = new TextDecoder().decode(res.stderr);
+  if (signal?.aborted) return { success: false, stdout: "", stderr: `cue did not finish within ${budgetMs} ms\n${stderr}` };
+  return { success: res.success, stdout: new TextDecoder().decode(res.stdout), stderr };
 }
 
 export async function emitFiles(code: string): Promise<Record<string, { text: string; data?: any }>> {
